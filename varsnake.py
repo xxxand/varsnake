@@ -117,6 +117,12 @@ def walk_ast(roots, lambda_scopes=None):
             if node.get("isImplicit") and node.get("kind") in SPECIAL_FUNCTION_KINDS:
                 continue
             children = node.get("inner", ())
+            if node.get("explicitlyDefaulted") == "default":
+                # An implicit or explicitly defaulted operator can have a
+                # synthesized body. Its member accesses have no source tokens.
+                children = [
+                    child for child in children if child.get("kind") != "CompoundStmt"
+                ]
             if lambda_scopes is not None:
                 if node.get("kind") == "LambdaExpr":
                     # The closure's call operator also contains the body.

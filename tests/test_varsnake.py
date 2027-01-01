@@ -148,6 +148,42 @@ class VarSnakeTests(unittest.TestCase):
         self.assertIn("return __(_____) - __(_____.get());", output)
         self.assert_compiles(output)
 
+    def test_fields_are_renamed_with_implicit_and_defaulted_assignment(self):
+        output = self.convert(
+            """\
+            struct Point { double x, y; };
+            struct Circle { double x, y, radius; };
+            struct Defaulted {
+                int value;
+                Defaulted& operator=(const Defaulted&) = default;
+            };
+            struct Custom {
+                int value;
+                constexpr Custom& operator=(const Custom& other) {
+                    value = other.value;
+                    return *this;
+                }
+            };
+            constexpr bool check() {
+                Point point{};
+                point = {1, 2};
+                Circle circle{};
+                circle = {point.x, point.y, 5};
+                Defaulted first{0}, second{6};
+                first = second;
+                Custom left{0}, right{7};
+                left = right;
+                return circle.x + circle.y + circle.radius + first.value + left.value == 21;
+            }
+            static_assert(check());
+            """
+        )
+        self.assertIn("struct Point { double _, __; };", output)
+        self.assertIn("struct Circle { double ___, ____, _____; };", output)
+        self.assertIn("int ______;\n    Defaulted& operator=", output)
+        self.assertIn("_______ = ________._______;", output)
+        self.assert_compiles(output)
+
     def test_lambda_captures_and_nested_shadowing(self):
         output = self.convert(
             """\
