@@ -54,3 +54,7 @@ python -m http.server --directory _site 8000
 ## 测试
 
 运行 `python -m unittest discover -s tests -v`。测试需要 `clang++`；也可以通过 `VARSNAKE_CLANG` 指定路径。Pages 工作流在构建前会运行这组测试。
+
+## 许可
+
+本项目采用 [MIT + No Capture License (MITNC-1.1)](LICENSE)，作者 jxxyyy。
