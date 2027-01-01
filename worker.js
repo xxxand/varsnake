@@ -56,6 +56,8 @@ from varsnake import rename
 
 def convert(source, ast, filename, order, seed, functions, aliases):
     roots = json.loads(ast).get("inner", [])
+    # Pyodide passes JavaScript null as a distinct value from Python None.
+    seed = seed if isinstance(seed, str) else None
     result, renamed, skipped = rename(
         source.encode(), roots, filename, order, seed, functions=functions, aliases=aliases
     )
