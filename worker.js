@@ -4,8 +4,34 @@ const files = new URL("runtime/", self.location.href);
 const filename = "input.cpp";
 let runtime;
 let log = "";
-let captureTokens = false;
+let captureMode = "";
 let tokenRemainder = "";
+let recordNames;
+let previousToken = "";
+
+function recordToken(line) {
+  const token = /^(\w+) '([^'\r\n]*)'.*\bLoc=</.exec(line);
+  if (!token) return "";
+  const [, kind, name] = token;
+  let captured = "";
+  if (/^(?:__attribute(?:__)?|__declspec|asm|__asm(?:__)?|import|module)$/.test(name)) {
+    captured = name;
+  } else if (/^(?:[lr]_(?:square|paren)|semi)$/.test(kind)) {
+    captured = kind;
+  } else if (kind === "identifier" && (recordNames.has(name) || /^_+$/.test(name))) {
+    captured = line;
+  }
+  // Preserve adjacency between an attribute opener and its delimiter.
+  const output = captured || (previousToken ? "-" : "");
+  previousToken = captured;
+  return output;
+}
+
+const tokenFilters = {
+  records: recordToken,
+  macros: (line) => /^#define _+(?=[ \t(]|$)/.exec(line)?.[0],
+  aliases: (line) => line.startsWith("identifier '") && /Loc=<input\.cpp:\d+:\d+>$/.test(line) && line,
+};
 
 async function get(url) {
   const response = await fetch(url);
@@ -31,12 +57,10 @@ async function initialize() {
     readBuffer,
     compileStreaming: async (name) => WebAssembly.compile(await readBuffer(name)),
     hostWrite(text) {
-      if (captureTokens) {
+      if (captureMode) {
         const lines = (tokenRemainder + text).split("\n");
         tokenRemainder = lines.pop();
-        text = lines.filter((line) =>
-          line.startsWith("identifier '") && /Loc=<input\.cpp:\d+:\d+>$/.test(line)
-        ).map((line) => `${line}\n`).join("");
+        text = lines.map(tokenFilters[captureMode]).filter(Boolean).map((line) => `${line}\n`).join("");
       }
       log += text;
       if (log.length > 16 * 1024 * 1024) {
@@ -61,34 +85,49 @@ async function initialize() {
   python.FS.writeFile("varsnake.py", script);
   python.runPython(`
 import json
-from varsnake import AliasProbe, prepare_alias_probe, rename
+from varsnake import LINE_DIRECTIVE, AliasProbe, RecordNames, prepare_alias_probe, prepare_record_names, rename
 
 def prepare(source, ast, filename):
     return prepare_alias_probe(source.encode(), json.loads(ast).get("inner", []), filename)
 
-def convert(source, ast, filename, order, seed, functions, aliases, probe, diagnostics, tokens):
+def prepare_records(source, ast, filename):
+    return prepare_record_names(source.encode(), json.loads(ast).get("inner", []), filename)
+
+def record_names(records):
+    return json.dumps([
+        name.decode() for name in records.declarations
+        if name not in records.blocked
+    ] if not LINE_DIRECTIVE.search(records.source) else [])
+
+def convert(source, ast, filename, order, seed, functions, aliases, probe, diagnostics, tokens, records, record_tokens):
     roots = json.loads(ast).get("inner", [])
     # Pyodide passes JavaScript null as a distinct value from Python None.
     seed = seed if isinstance(seed, str) else None
     evidence = ((), ())
     if isinstance(probe, AliasProbe) and diagnostics:
         evidence = probe.references(diagnostics.encode(), tokens.encode().splitlines(), filename)
+    records = records if isinstance(records, RecordNames) else None
+    record_evidence = records.references(record_tokens.encode().splitlines()) if records and record_tokens else None
     result, renamed, skipped = rename(
         source.encode(), roots, filename, order, seed,
         functions=functions, aliases=aliases, alias_evidence=evidence,
+        records=records, record_evidence=record_evidence,
     )
     return json.dumps(dict(source=result.decode(), renamed=renamed, skipped=skipped))
 `);
   return {
     compiler, clang, prepare: python.globals.get("prepare"), convert: python.globals.get("convert"),
+    prepareRecords: python.globals.get("prepare_records"),
+    getRecordNames: python.globals.get("record_names"),
   };
 }
 
-self.onmessage = async ({ data: { source, order, seed, functions, aliases } }) => {
+self.onmessage = async ({ data: { source, order, seed, functions, aliases, types } }) => {
   let probe;
+  let records;
   try {
     runtime ??= initialize();
-    const { compiler, clang, prepare, convert } = await runtime;
+    const { compiler, clang, prepare, convert, prepareRecords, getRecordNames } = await runtime;
     const runClang = (...flags) => {
       log = "";
       return compiler.run(
@@ -112,6 +151,30 @@ self.onmessage = async ({ data: { source, order, seed, functions, aliases } }) =
     const ast = log.slice(start, end + 2);
     let diagnostics = "";
     let tokens = "";
+    let recordTokens = "";
+    if (types) {
+      records = prepareRecords(source, ast, filename);
+      const names = JSON.parse(getRecordNames(records));
+      if (names.length) {
+        self.postMessage({ status: "正在核对结构体和类名的用法…" });
+        try {
+          captureMode = "records";
+          recordNames = new Set(names);
+          await runClang("-dump-tokens");
+          const spelled = log;
+          tokenRemainder = "";
+          captureMode = "macros";
+          await runClang("-E", "-dD");
+          recordTokens = spelled + log;
+        } catch {
+          // Unverified record names stay as written.
+        } finally {
+          captureMode = "";
+          recordNames = undefined;
+          previousToken = tokenRemainder = "";
+        }
+      }
+    }
     if (aliases) {
       probe = prepare(source, ast, filename);
       if (probe) {
@@ -124,7 +187,7 @@ self.onmessage = async ({ data: { source, order, seed, functions, aliases } }) =
           );
           if (log.includes("varsnake-alias-probe-")) {
             diagnostics = log;
-            captureTokens = true;
+            captureMode = "aliases";
             await runClang("-dump-tokens");
             tokens = log;
           }
@@ -135,14 +198,16 @@ self.onmessage = async ({ data: { source, order, seed, functions, aliases } }) =
       }
     }
     const result = JSON.parse(
-      convert(source, ast, filename, order, seed, functions, aliases, probe, diagnostics, tokens),
+      convert(source, ast, filename, order, seed, functions, aliases,
+        probe, diagnostics, tokens, records, recordTokens),
     );
     self.postMessage({ result });
   } catch (error) {
     self.postMessage({ error: error.message });
   } finally {
     probe?.destroy();
-    captureTokens = false;
+    records?.destroy();
+    captureMode = "";
     tokenRemainder = "";
     log = "";
   }

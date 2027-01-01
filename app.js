@@ -7,6 +7,7 @@ const seed = document.querySelector("#seed");
 const seedField = document.querySelector("#seed-field");
 const functions = document.querySelector("#functions");
 const aliases = document.querySelector("#aliases");
+const types = document.querySelector("#types");
 const form = document.querySelector("#settings");
 const convert = document.querySelector("#convert");
 const copy = document.querySelector("#copy");
@@ -32,7 +33,7 @@ function clearResult() {
 function setBusy(value) {
   busy = value;
   source.readOnly = value;
-  for (const control of [file, example, order, seed, functions, aliases, convert]) {
+  for (const control of [file, example, order, seed, functions, aliases, types, convert]) {
     control.disabled = value;
   }
 }
@@ -50,6 +51,7 @@ order.addEventListener("change", () => {
 seed.addEventListener("input", clearResult);
 functions.addEventListener("change", clearResult);
 aliases.addEventListener("change", clearResult);
+types.addEventListener("change", clearResult);
 source.addEventListener("input", () => {
   loadedSource = undefined;
   clearResult();
@@ -145,6 +147,7 @@ form.addEventListener("submit", (event) => {
       seed: seed.value || null,
       functions: functions.checked,
       aliases: aliases.checked,
+      types: types.checked,
     });
   } catch (error) {
     stopWorker(error.message);

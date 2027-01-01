@@ -7,6 +7,7 @@ import re
 from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field
+from itertools import chain
 
 VARIABLE_KINDS = {"VarDecl", "ParmVarDecl", "FieldDecl", "BindingDecl"}
 FUNCTION_KINDS = {"FunctionDecl", "CXXMethodDecl"}
@@ -16,6 +17,12 @@ SPECIAL_FUNCTION_KINDS = {
     "CXXConversionDecl",
 }
 ALIAS_KINDS = {"TypeAliasDecl", "TypedefDecl"}
+RECORD_KINDS = {
+    "CXXRecordDecl",
+    "ClassTemplateSpecializationDecl",
+    "ClassTemplatePartialSpecializationDecl",
+}
+RECORD_NAME_KINDS = RECORD_KINDS | {"ClassTemplateDecl"} | SPECIAL_FUNCTION_KINDS
 CAST_KINDS = {
     "CXXFunctionalCastExpr",
     "CXXStaticCastExpr",
@@ -48,6 +55,23 @@ END_TOP_LEVEL_NODE = re.compile(rb"^    \},?[ \t]*\r?$", re.MULTILINE)
 DECL_LOCATION = re.compile(
     rb'^      "loc": (\{\}|\{\n[\s\S]*?^      \}),', re.MULTILINE
 )
+CLANG_TOKEN = re.compile(rb"^(\w+) '([^'\r\n]*)'[^\r\n]*?\bLoc=<(.*)>$")
+UNDERSCORE_MACRO = re.compile(rb"^#define (_+)(?=[ \t(\r\n]|$)")
+ATTRIBUTE_OPENERS = {
+    b"__attribute",
+    b"__attribute__",
+    b"__declspec",
+    b"asm",
+    b"__asm",
+    b"__asm__",
+}
+MODULE_OPENERS = {b"import", b"module"}
+CONTEXTUAL_NAMES = MODULE_OPENERS | {
+    b"final",
+    b"override",
+    b"replaceable_if_eligible",
+    b"trivially_relocatable_if_eligible",
+}
 
 
 @dataclass
@@ -280,6 +304,96 @@ def prepare_alias_probe(source, roots, filename):
     return AliasProbe(b"".join(parts), marker, boundaries, shifts)
 
 
+@dataclass
+class RecordNames:
+    source: bytes
+    filename: str
+    declarations: dict[bytes, int]
+    blocked: set[bytes]
+
+    def references(self, token_lines):
+        """Check the unexpanded spelling of every candidate in the translation unit."""
+        filename = re.escape(self.filename.encode())
+        plain = re.compile(filename + rb":(\d+):(\d+)")
+        starts = [0, *(m.end() for m in re.finditer(rb"\r\n|\r|\n", self.source))]
+        positions = defaultdict(set)
+        blocked = self.blocked.copy()
+        reserved = set()
+        previous = b""
+        depth = 0
+        opening = closing = b""
+        in_module = False
+        for line in token_lines:
+            if macro := UNDERSCORE_MACRO.match(line):
+                reserved.add(len(macro[1]))
+                continue
+            if line.startswith(b"#"):
+                continue
+            line = line.rstrip(b"\r\n")
+            token = CLANG_TOKEN.match(line)
+            # The browser abbreviates tokens whose source position isn't needed.
+            kind, name, location = token.groups() if token else (line, line, b"")
+            # Attribute and asm operands can contain identifiers that aren't
+            # C++ declarations, including unknown attributes omitted by the AST.
+            if depth:
+                depth += (kind == opening) - (kind == closing)
+            elif previous == kind == b"l_square":
+                opening, closing, depth = b"l_square", b"r_square", 2
+            elif previous in ATTRIBUTE_OPENERS and kind == b"l_paren":
+                opening, closing, depth = b"l_paren", b"r_paren", 1
+            previous = name if name in ATTRIBUTE_OPENERS else kind
+            if name in MODULE_OPENERS or kind in MODULE_OPENERS:
+                in_module = True
+            elif kind == b"semi":
+                in_module = False
+            if kind != b"identifier":
+                continue
+            if not name.strip(b"_"):
+                reserved.add(len(name))
+            if name not in self.declarations:
+                continue
+            where = plain.fullmatch(location)
+            if depth or in_module or where is None:
+                blocked.add(name)
+            else:
+                row, column = map(int, where.groups())
+                if 0 < row <= len(starts):
+                    positions[name].add(starts[row - 1] + column - 1)
+        return positions, blocked, reserved
+
+
+def prepare_record_names(source, roots, filename):
+    declarations = {}
+    defined = set()
+    blocked = CONTEXTUAL_NAMES.copy()
+    for node, _ in walk_ast(roots):
+        if not node.get("name"):
+            continue
+        name = node["name"].encode()
+        kind = node["kind"]
+        if kind in RECORD_KINDS and not node.get("isImplicit"):
+            if node.get("tagUsed") == "union":
+                blocked.add(name)
+                continue
+            loc = node.get("loc", {})
+            if in_main_file(loc, filename):
+                offset = loc["offset"]
+                if (
+                    loc["tokLen"] == len(name)
+                    and source[offset : offset + len(name)] == name
+                ):
+                    declarations[name] = min(declarations.get(name, offset), offset)
+                    if node.get("completeDefinition"):
+                        defined.add(name)
+        elif kind not in RECORD_NAME_KINDS and (
+            kind.endswith("Decl") or kind in {"LabelStmt", "MemberExpr"}
+        ):
+            blocked.add(name)
+    return RecordNames(
+        source, filename, {name: declarations[name] for name in defined}, blocked
+    )
+
+
 def rename(
     source,
     roots,
@@ -290,6 +404,8 @@ def rename(
     functions=False,
     aliases=False,
     alias_evidence=((), ()),
+    records=None,
+    record_evidence=None,
 ):
     tokens = {
         match.start(): match["identifier"]
@@ -509,6 +625,33 @@ def rename(
             symbol.positions.add(offset)
             owners[offset].add(symbol.declaration)
 
+    record_reserved = set()
+    if records is not None:
+        proven, blocked_records, record_reserved = record_evidence or ({}, set(), set())
+        spellings = defaultdict(set)
+        for offset, name in tokens.items():
+            if name in records.declarations:
+                spellings[name].add(offset)
+        blocked_records = blocked_records | records.blocked | set(captures.values())
+        # A spelling group keeps dependent type references and specializations
+        # in sync, provided no token is shared with a different kind of symbol.
+        for name, declaration in records.declarations.items():
+            if declaration in by_declaration:
+                continue
+            positions = spellings[name]
+            blocked = (
+                name in blocked_records
+                or positions != proven.get(name)
+                or not positions.isdisjoint(directive_positions)
+                or any(offset in owners for offset in positions)
+            )
+            by_declaration[declaration] = Symbol(
+                name, declaration, False, positions, blocked, has_definition=True
+            )
+            if not blocked:
+                for offset in positions:
+                    owners[offset].add(declaration)
+
     # An unaccounted spelling may be a dependent reference, an inactive branch
     # or a use for which Clang's JSON has no location (e.g. a designated initializer).
     blocked_names.update(
@@ -545,7 +688,9 @@ def rename(
             elif symbol.name not in blocked_functions:
                 groups[symbol.name].append(symbol)
 
-    reserved = {len(name) for name in tokens.values() if not name.strip(b"_")}
+    reserved = {
+        len(name) for name in tokens.values() if not name.strip(b"_")
+    } | record_reserved
     lengths = []
     length = 1
     while len(lengths) < len(groups):
@@ -627,6 +772,30 @@ def native_alias_evidence(probe, clang, filename):
             return evidence if process.wait() == 0 else ((), ())
 
 
+def native_record_evidence(records, clang, filename):
+    import subprocess
+
+    with (
+        subprocess.Popen(
+            [*clang, "-Xclang", "-dump-tokens", "--", filename],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        ) as tokens,
+        subprocess.Popen(
+            [*clang, "-E", "-dD", "--", filename],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        ) as preprocessor,
+    ):
+        # Reserve macros from headers even when an unused definition doesn't
+        # appear in the original token stream.
+        macros = filter(UNDERSCORE_MACRO.match, preprocessor.stdout)
+        evidence = records.references(chain(tokens.stderr, macros))
+        if tokens.wait() == preprocessor.wait() == 0:
+            return evidence
+    return None
+
+
 def main():
     import argparse
     import mmap
@@ -649,6 +818,9 @@ def main():
         "--aliases",
         action="store_true",
         help="also rename using and typedef type aliases",
+    )
+    parser.add_argument(
+        "--types", action="store_true", help="also rename struct and class types"
     )
     parser.add_argument("--std", default="c++20", help="C++ standard (default: c++20)")
     parser.add_argument("--clang", default="clang++", help="Clang C++ executable")
@@ -682,6 +854,11 @@ def main():
         evidence = ((), ())
         if args.aliases and (probe := prepare_alias_probe(source, roots, filename)):
             evidence = native_alias_evidence(probe, clang, filename)
+        records = record_evidence = None
+        if args.types:
+            records = prepare_record_names(source, roots, filename)
+            if records.declarations and not LINE_DIRECTIVE.search(source):
+                record_evidence = native_record_evidence(records, clang, filename)
         result, renamed, skipped = rename(
             source,
             roots,
@@ -691,6 +868,8 @@ def main():
             functions=args.functions,
             aliases=args.aliases,
             alias_evidence=evidence,
+            records=records,
+            record_evidence=record_evidence,
         )
         if args.output == "-":
             sys.stdout.buffer.write(result)

@@ -216,6 +216,138 @@ class VarSnakeTests(unittest.TestCase):
         self.assertIn("[SPELL(macro_name) = _] { return macro_name; }", output)
         self.assert_compiles(output)
 
+    def test_record_names_update_declarations_and_references(self):
+        source = """\
+            namespace api {
+                struct Base;
+                struct Base {
+                    constexpr Base();
+                    constexpr virtual ~Base();
+                    constexpr virtual int read() const { return 1; }
+                };
+                constexpr Base::Base() = default;
+                constexpr Base::~Base() {}
+                class Derived : public Base {
+                public:
+                    struct Nested {};
+                    constexpr Derived() : Base() {}
+                    constexpr ~Derived() override {}
+                    constexpr int read() const override { return 2; }
+                };
+            }
+            using api::Derived;
+            using Alias = Derived;
+            constexpr int check() {
+                Alias value;
+                Derived::Nested nested;
+                api::Base const& base = static_cast<api::Base const&>(value);
+                return base.read();
+            }
+            static_assert(check() == 2);
+            void destroy(Derived* ptr) { ptr->Derived::~Derived(); }
+            """
+        default = self.convert(source)
+        self.assertIn("class Derived : public Base", default)
+        self.assertIn("->Derived::~Derived();", default)
+        output = self.convert(source, "--types", "--aliases", "--functions")
+        self.assertIn("struct _;", output)
+        self.assertIn("constexpr _::_() = default;", output)
+        self.assertIn("constexpr _::~_() {}", output)
+        self.assertIn("class __ : public _", output)
+        self.assertIn("constexpr __() : _() {}", output)
+        self.assertIn("int read() const override", output)
+        self.assertIn("using api::__;", output)
+        self.assertIn("using ____ = __;", output)
+        self.assertIn("__::___", output)
+        self.assertIn("static_cast<api::_ const&>", output)
+        self.assertIn("->__::~__();", output)
+        self.assert_compiles(output)
+
+    def test_class_template_specializations_and_dependent_type_names(self):
+        output = self.convert(
+            """\
+            template<class T> struct Box;
+            template<class T> struct Box {
+                using Item = T;
+                constexpr Box();
+                T get() const { return {}; }
+            };
+            template<class T> constexpr Box<T>::Box() = default;
+            template<class T> struct Box<T*> { using Item = T; };
+            template<> struct Box<int> { using Item = int; };
+            template struct Box<double>;
+            template<class T> using Alias = typename T::template Rebind<Box<T>>;
+            static_assert(sizeof(Box<int>::Item) == sizeof(int));
+            static_assert(sizeof(Box<long*>::Item) == sizeof(long));
+            """,
+            "--types",
+        )
+        self.assertIn("template<class T> struct _;", output)
+        self.assertIn("template<class T> constexpr _<T>::_() = default;", output)
+        self.assertIn("template<class T> struct _<T*>", output)
+        self.assertIn("template<> struct _<int>", output)
+        self.assertIn("template struct _<double>;", output)
+        self.assertIn("typename T::template Rebind<_<T>>", output)
+        self.assert_compiles(output)
+
+    def test_record_names_skip_macros_headers_and_other_uses_of_the_name(self):
+        (self.work / "project.hpp").write_text(
+            "namespace header { struct External {}; }\n"
+            "#define EXTERNAL_MACRO Hidden ## Type\n"
+            "#define __() int\n"
+            "constexpr int _ = 1;\n",
+            encoding="utf-8",
+        )
+        output = self.convert(
+            """\
+            #include "project.hpp"
+            struct External {};
+            struct HiddenType {};
+            struct Collision {};
+            struct inactive {};
+            struct deprecated {};
+            struct final {};
+            struct Plain final { Plain() {} };
+            [[deprecated]] void unused();
+            #if 0
+            inactive example;
+            #endif
+            static_assert(sizeof(EXTERNAL_MACRO) == sizeof(header::External));
+            int main() {
+                auto evaluate = [Collision = 1] { return Collision; };
+                return evaluate() + sizeof(Plain) - 2;
+            }
+            """,
+            "--types",
+        )
+        for name in (
+            "External",
+            "HiddenType",
+            "Collision",
+            "inactive",
+            "deprecated",
+            "final",
+        ):
+            self.assertIn(f"struct {name} {{}};", output)
+        self.assertIn("[[deprecated]] void unused();", output)
+        self.assertIn("struct ___ final { ___() {} };", output)
+        self.assertIn("sizeof(___)", output)
+        self.assert_compiles(output)
+
+    def test_record_names_leave_module_declarations_intact(self):
+        output = self.convert(
+            """\
+            export module Shared;
+            export struct Shared {};
+            export struct Local : Shared {};
+            """,
+            "--types",
+        )
+        self.assertIn("export module Shared;", output)
+        self.assertIn("export struct Shared {};", output)
+        self.assertIn("export struct _ : Shared {};", output)
+        self.assert_compiles(output)
+
     def test_random_order_with_and_without_seed(self):
         source = "int main() { int one = 1, two = 2, three = 3; return one + two - three; }\n"
         first = self.convert(source, "--order", "random", "--seed", "42")
