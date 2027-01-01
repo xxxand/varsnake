@@ -24,16 +24,24 @@ CAST_KINDS = {
     "CXXDynamicCastExpr",
     "CStyleCastExpr",
 }
+IDENTIFIER = rb"[a-zA-Z_\x80-\xff][a-zA-Z_0-9\x80-\xff]*"
 TOKENS = re.compile(
     rb"""//(?:\\\r?\n|[^\r\n])*|/\*[\s\S]*?\*/"""
     rb'|(?:u8|u|U|L)?R"([^\s()\\]{0,16})\([\s\S]*?\)\1"'
     rb"""|(?:u8|u|U|L)?(?:"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')"""
     rb"""|(?:[0-9]|\.[0-9])(?:[eEpP][+-]|[a-zA-Z_0-9.]|'[a-zA-Z_0-9])*"""
-    rb"""|(?P<identifier>[a-zA-Z_\x80-\xff][a-zA-Z_0-9\x80-\xff]*)"""
+    rb"|(?P<identifier>" + IDENTIFIER + rb")"
 )
 DIRECTIVE = re.compile(rb"^[ \t]*(?:#|%:)(?:\\[ \t]*\r?\n|[^\r\n])*", re.MULTILINE)
 LINE_DIRECTIVE = re.compile(
     rb"(?:#|%:)(?:[ \t]|/\*[\s\S]*?\*/|\\\r?\n)*(?:line\b|[0-9])"
+)
+TRIVIA = rb"(?:\s|\\\r?\n|//(?:\\\r?\n|[^\r\n])*|/\*[\s\S]*?\*/)*"
+SKIP_TRIVIA = re.compile(TRIVIA)
+SIZEOF_PACK = re.compile(
+    TRIVIA.join(
+        (rb"sizeof", rb"\.\.\.", rb"\(", rb"(?P<name>" + IDENTIFIER + rb")", rb"\)")
+    )
 )
 TOP_LEVEL_NODE = re.compile(rb"^    \{[ \t]*\r?\n", re.MULTILINE)
 END_TOP_LEVEL_NODE = re.compile(rb"^    \},?[ \t]*\r?$", re.MULTILINE)
@@ -75,17 +83,98 @@ def main_declarations(dump, filename):
                 yield json.loads(dump[start.start() : end].rstrip().removesuffix(b","))
 
 
-def walk_ast(roots):
+def walk_ast(roots, lambda_scopes=None):
     for root in roots:
-        stack = [root]
+        stack = [(root, ())]
         while stack:
-            node = stack.pop()
+            node, scopes = stack.pop()
             # Synthesized special members can refer to fields at the class
             # name's location even though there is no source token to edit.
             if node.get("isImplicit") and node.get("kind") in SPECIAL_FUNCTION_KINDS:
                 continue
-            yield node
-            stack.extend(reversed(node.get("inner", ())))
+            children = node.get("inner", ())
+            if lambda_scopes is not None:
+                if node.get("kind") == "LambdaExpr":
+                    # The closure's call operator also contains the body.
+                    # Capture initializers use the enclosing scope.
+                    children = children[:-1]
+                if node.get("id") in lambda_scopes:
+                    scopes = (lambda_scopes[node["id"]], *scopes)
+            yield node, scopes
+            stack.extend((child, scopes) for child in reversed(children))
+
+
+def expansion_offset(location, filename):
+    location = location.get("expansionLoc", location)
+    if in_main_file(location, filename):
+        return location["offset"]
+    return None
+
+
+def lambda_captures(nodes, source, tokens, filename):
+    """Recover init-capture declarations and implicit capture bookkeeping."""
+    scopes = {}
+    declarations = {}
+    packs = defaultdict(set)
+    synthetic_refs = set()
+    for node in nodes:
+        if node.get("kind") != "LambdaExpr":
+            continue
+        closure, *initializers, _ = node["inner"]
+        if closure["id"] in scopes:
+            continue
+        captures = {}
+        opaque = False
+        fields = (
+            child for child in closure.get("inner", ()) if child["kind"] == "FieldDecl"
+        )
+        for capture, initializer in zip(fields, initializers):
+            location = capture["loc"]
+            begin = initializer.get("range", {}).get("begin", {})
+            offset = expansion_offset(location, filename)
+            start = expansion_offset(begin, filename)
+            is_pack = capture.get("type", {}).get("qualType", "").endswith("...")
+            if offset is None or start is None:
+                opaque = True
+                if is_pack:
+                    packs[None].add(None)
+                continue
+            if start < offset:
+                # Clang anchors the generated read at the capture default
+                # instead of at the actual reference in the body.
+                for child, _ in walk_ast([initializer]):
+                    end = child.get("range", {}).get("end", {})
+                    if child.get("kind") == "DeclRefExpr" and (
+                        expansion_offset(end, filename) == start
+                    ):
+                        synthetic_refs.add(child["id"])
+                continue
+
+            name = tokens.get(offset)
+            if name is None and source[offset : offset + 1] == b"*":
+                continue  # [*this]
+            if (
+                "expansionLoc" in location
+                or name is None
+                or location.get("tokLen") != len(name)
+            ):
+                opaque = True
+                if is_pack:
+                    packs[None].add(None)
+                continue
+            next_token = SKIP_TRIVIA.match(source, offset + len(name)).end()
+            if source[next_token : next_token + 1] in (b"=", b"(", b"{"):
+                captures[name] = offset
+                declarations[offset] = name
+                if is_pack:
+                    packs[name].add(offset)
+            elif start > offset:
+                # An initializer without a spelled delimiter can come from a macro.
+                opaque = True
+                if is_pack:
+                    packs[name].add(None)
+        scopes[closure["id"]] = captures, opaque
+    return scopes, declarations, packs, synthetic_refs
 
 
 def alias_reference(node):
@@ -161,7 +250,7 @@ def prepare_alias_probe(source, roots, filename):
     while marker in source:
         marker += b"-"
     declarations = {}
-    for node in walk_ast(roots):
+    for node, _ in walk_ast(roots):
         if node.get("kind") not in ALIAS_KINDS or not node.get("name"):
             continue
         if any(
@@ -213,7 +302,10 @@ def rename(
         for token in TOKENS.finditer(source, line.start(), line.end())
         if token["identifier"]
     }
-    nodes = list(walk_ast(roots))
+    nodes = [node for node, _ in walk_ast(roots)]
+    scopes, captures, packs, synthetic_refs = lambda_captures(
+        nodes, source, tokens, filename
+    )
     by_id = {}
     by_declaration = {}
     owners = defaultdict(set)
@@ -237,6 +329,11 @@ def rename(
 
     for node in nodes:
         kind = node.get("kind")
+        if node.get("isParameterPack") and node.get("name"):
+            name = node["name"].encode()
+            # Clang gives the invented type pack for `auto... args` a
+            # different name ("args:auto") from the parameter pack itself.
+            packs[name].add(position(node.get("loc", {}), name))
         if kind not in kinds or not node.get("name") or node.get("isImplicit"):
             continue
         if kind == "FunctionDecl" and node["name"] == "main":
@@ -278,12 +375,86 @@ def rename(
             )
         owners[offset].add(symbol.declaration)
 
+    for offset, name in captures.items():
+        if offset not in by_declaration and offset not in directive_positions:
+            by_declaration[offset] = Symbol(
+                name, offset, False, positions={offset}, has_definition=True
+            )
+            owners[offset].add(offset)
+
+    if captures:
+        # Clang refers to init-captures as VarDecls without emitting the
+        # declarations. Bind those IDs using the enclosing closure scopes.
+        declared = {
+            node["id"] for node in nodes if node.get("kind", "").endswith("Decl")
+        }
+        for node, enclosing in walk_ast(roots, scopes):
+            if not enclosing or node.get("kind") != "DeclRefExpr":
+                continue
+            reference = node.get("referencedDecl", {})
+            target = reference.get("id")
+            if (
+                reference.get("kind") != "VarDecl"
+                or target in declared
+                or node.get("foundReferencedDecl")
+                or node["id"] in synthetic_refs
+            ):
+                continue
+            span = node.get("range", {})
+            begin = expansion_offset(span.get("begin", {}), filename)
+            end = expansion_offset(span.get("end", {}), filename)
+            if begin != end:
+                continue  # An init-capture cannot be qualified.
+            name = reference["name"].encode()
+            for names, opaque in enclosing:
+                if name in names:
+                    symbol = by_declaration.get(names[name])
+                    if (
+                        symbol is not None
+                        and by_id.setdefault(target, symbol) is not symbol
+                    ):
+                        blocked_names.add(name)
+                    break
+                if opaque:
+                    # An uneditable capture may shadow one in an outer lambda.
+                    if any(name in outer for outer, _ in enclosing):
+                        blocked_names.add(name)
+                    break
+
     for node in nodes:
         kind = node.get("kind")
         if kind == "DeclRefExpr":
+            if node["id"] in synthetic_refs:
+                continue
             target = node.get("referencedDecl", {}).get("id")
         elif kind == "MemberExpr":
             target = node.get("referencedMemberDecl")
+        elif kind == "SizeOfPackExpr":
+            # Clang provides the pack's spelling but no declaration ID.
+            name = node["name"].encode()
+            candidates = packs.get(name, ())
+            span = node["range"]
+            begin, end = span["begin"], span["end"]
+            if (
+                len(candidates) == 1
+                and None not in packs
+                and in_main_file(begin, filename)
+                and in_main_file(end, filename)
+                and (symbol := by_declaration.get(next(iter(candidates)))) is not None
+                and (
+                    match := SIZEOF_PACK.fullmatch(
+                        source, begin["offset"], end["offset"] + end["tokLen"]
+                    )
+                )
+                and match["name"] == name
+                and match.start("name") not in directive_positions
+            ):
+                offset = match.start("name")
+                symbol.positions.add(offset)
+                owners[offset].add(symbol.declaration)
+            else:
+                blocked_names.add(name)
+            continue
         elif kind == "UsingShadowDecl":
             # Importing a declaration also uses its name; keep the using line intact.
             symbol = by_id.get(node.get("target", {}).get("id"))
