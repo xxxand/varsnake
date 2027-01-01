@@ -45,6 +45,13 @@ LINE_DIRECTIVE = re.compile(
 )
 TRIVIA = rb"(?:\s|\\\r?\n|//(?:\\\r?\n|[^\r\n])*|/\*[\s\S]*?\*/)*"
 SKIP_TRIVIA = re.compile(TRIVIA)
+HEADER_DIRECTIVE = re.compile(
+    rb"[ \t]*(?:#|%:)"
+    + TRIVIA
+    + rb"(?:include(?:_next)?|import)\b"
+    + TRIVIA
+    + rb"(?P<header><[^>\r\n]+>)"
+)
 SIZEOF_PACK = re.compile(
     TRIVIA.join(
         (rb"sizeof", rb"\.\.\.", rb"\(", rb"(?P<name>" + IDENTIFIER + rb")", rb"\)")
@@ -123,6 +130,10 @@ def walk_ast(roots, lambda_scopes=None):
                 children = [
                     child for child in children if child.get("kind") != "CompoundStmt"
                 ]
+            elif node.get("kind") == "BindingDecl":
+                # Aggregate decomposition synthesizes a member access at the
+                # binding's spelling, which is a separate identifier.
+                children = [child for child in children if child["kind"] != "MemberExpr"]
             if lambda_scopes is not None:
                 if node.get("kind") == "LambdaExpr":
                     # The closure's call operator also contains the body.
@@ -337,7 +348,6 @@ class RecordNames:
                 continue
             line = line.rstrip(b"\r\n")
             token = CLANG_TOKEN.match(line)
-            # The browser abbreviates tokens whose source position isn't needed.
             kind, name, location = token.groups() if token else (line, line, b"")
             # Attribute and asm operands can contain identifiers that aren't
             # C++ declarations, including unknown attributes omitted by the AST.
@@ -400,6 +410,77 @@ def prepare_record_names(source, roots, filename):
     )
 
 
+def field_initializers(roots, filename):
+    for node, _ in walk_ast(roots):
+        if node.get("kind") != "CXXConstructorDecl":
+            continue
+        for child in node.get("inner", ()):
+            target = child.get("anyInit", {})
+            if target.get("kind") != "FieldDecl":
+                continue
+            expression = child["inner"][0]
+            span = expression.get("range", {})
+            begin, end = span.get("begin", {}), span.get("end", {})
+            if expression.get("kind") == "CXXDefaultInitExpr" or (
+                in_main_file(begin, filename)
+                and begin["offset"] == node.get("loc", {}).get("offset")
+            ):
+                continue  # Implicit initialization has no member name to edit.
+            yield target["id"], target["name"].encode(), begin, end
+
+
+def initializer_references(source, filename, initializers, token_lines):
+    """Recover member names omitted from CXXCtorInitializer's JSON range."""
+    if not initializers:
+        return
+    locations = re.compile(
+        re.escape(filename.encode()) + rb":(\d+):(\d+)(?P<macro> <Spelling=.*>)?"
+    )
+    starts = [0, *(m.end() for m in re.finditer(rb"\r\n|\r|\n", source))]
+    tokens = []
+    indices = {}
+    for line in token_lines:
+        token = CLANG_TOKEN.match(line.rstrip(b"\r\n"))
+        if token is None or (where := locations.fullmatch(token[3])) is None:
+            continue
+        kind, name, _ = token.groups()
+        offset = None
+        row, column = map(int, where.groups()[:2])
+        if not where["macro"] and 0 < row <= len(starts):
+            offset = starts[row - 1] + column - 1
+            indices[offset] = len(tokens)
+        tokens.append((kind, name, offset))
+
+    closers = {b"l_paren": b"r_paren", b"l_brace": b"r_brace"}
+    for target, name, begin, end in initializers:
+        location = {}
+        first = indices.get(begin["offset"]) if in_main_file(begin, filename) else None
+        last = indices.get(end["offset"]) if in_main_file(end, filename) else None
+        if first is not None and last is not None:
+            # The expression may start at the member name, its opening
+            # delimiter, or the first argument, depending on its AST kind.
+            for index in range(max(1, first - 2), first + 1):
+                kind, spelling, offset = tokens[index]
+                if (
+                    kind != b"identifier"
+                    or spelling != name
+                    or offset is None
+                    or tokens[index - 1][0] not in (b"colon", b"comma")
+                    or index + 1 >= len(tokens)
+                ):
+                    continue
+                closer = closers.get(tokens[index + 1][0])
+                if closer and any(
+                    index + 1 < close < len(tokens) - 1
+                    and tokens[close][0] == closer
+                    and tokens[close + 1][0] in (b"comma", b"l_brace")
+                    for close in (last, last + 1)
+                ):
+                    location = {"offset": offset, "tokLen": len(name)}
+                    break
+        yield target, location
+
+
 def rename(
     source,
     roots,
@@ -410,6 +491,7 @@ def rename(
     functions=False,
     aliases=False,
     alias_evidence=((), ()),
+    initializer_evidence=(),
     records=None,
     record_evidence=None,
 ):
@@ -418,12 +500,17 @@ def rename(
         for match in TOKENS.finditer(source)
         if match["identifier"]
     }
-    directive_positions = {
-        token.start()
-        for line in DIRECTIVE.finditer(source)
-        for token in TOKENS.finditer(source, line.start(), line.end())
-        if token["identifier"]
-    }
+    directive_positions = set()
+    for line in DIRECTIVE.finditer(source):
+        header = HEADER_DIRECTIVE.match(source, line.start(), line.end())
+        for token in TOKENS.finditer(source, line.start(), line.end()):
+            if not token["identifier"]:
+                continue
+            offset = token.start()
+            if header and header.start("header") < offset < header.end("header"):
+                tokens.pop(offset, None)
+            else:
+                directive_positions.add(offset)
     nodes = [node for node, _ in walk_ast(roots)]
     scopes, captures, packs, synthetic_refs = lambda_captures(
         nodes, source, tokens, filename
@@ -431,7 +518,13 @@ def rename(
     by_id = {}
     by_declaration = {}
     owners = defaultdict(set)
+    unrelated_members = set()
     blocked_names = set()
+    dependent_members = {
+        node["member"].encode()
+        for node in nodes
+        if node.get("kind") == "CXXDependentScopeMemberExpr" and node.get("member")
+    }
     kinds = VARIABLE_KINDS.copy()
     if functions:
         kinds.update(FUNCTION_KINDS)
@@ -587,8 +680,25 @@ def rename(
             continue
         symbol = by_id.get(target)
         if symbol is None:
+            if kind == "MemberExpr" and target and node.get("name"):
+                name = node["name"].encode()
+                end = node.get("range", {}).get("end", {})
+                offset = position(end, name)
+                if offset is not None:
+                    unrelated_members.add(offset)
             continue
         offset = position(node.get("range", {}).get("end", {}), symbol.name)
+        if offset is None:
+            symbol.blocked = True
+        else:
+            symbol.positions.add(offset)
+            owners[offset].add(symbol.declaration)
+
+    for target, location in initializer_evidence:
+        symbol = by_id.get(target)
+        if symbol is None:
+            continue
+        offset = position(location, symbol.name)
         if offset is None:
             symbol.blocked = True
         else:
@@ -661,7 +771,10 @@ def rename(
     # An unaccounted spelling may be a dependent reference, an inactive branch
     # or a use for which Clang's JSON has no location (e.g. a designated initializer).
     blocked_names.update(
-        name for offset, name in tokens.items() if offset not in owners
+        name
+        for offset, name in tokens.items()
+        if offset not in owners
+        and (offset not in unrelated_members or name in dependent_members)
     )
     symbols = sorted(
         (
@@ -677,6 +790,7 @@ def rename(
         if not symbol.blocked
         and symbol.has_definition
         and symbol.name not in blocked_names
+        and symbol.positions.isdisjoint(unrelated_members)
         and all(len(owners[offset]) == 1 for offset in symbol.positions)
     }
     # Give overloads the same spelling. Keeping same-named functions together
@@ -802,6 +916,24 @@ def native_record_evidence(records, clang, filename):
     return None
 
 
+def native_initializer_evidence(source, roots, clang, filename):
+    import subprocess
+
+    initializers = list(field_initializers(roots, filename))
+    if initializers and not LINE_DIRECTIVE.search(source):
+        with subprocess.Popen(
+            [*clang, "-Xclang", "-dump-tokens", "--", filename],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        ) as process:
+            evidence = list(
+                initializer_references(source, filename, initializers, process.stderr)
+            )
+            if process.wait() == 0:
+                return evidence
+    return [(target, {}) for target, *_ in initializers]
+
+
 def main():
     import argparse
     import mmap
@@ -874,6 +1006,9 @@ def main():
             functions=args.functions,
             aliases=args.aliases,
             alias_evidence=evidence,
+            initializer_evidence=native_initializer_evidence(
+                source, roots, clang, filename
+            ),
             records=records,
             record_evidence=record_evidence,
         )

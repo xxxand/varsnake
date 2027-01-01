@@ -184,6 +184,106 @@ class VarSnakeTests(unittest.TestCase):
         self.assertIn("_______ = ________._______;", output)
         self.assert_compiles(output)
 
+    def test_constructor_initializers_rename_fields_and_same_named_variables(self):
+        output = self.convert(
+            """\
+            constexpr int n = 4;
+            struct Buffer {
+                int value;
+                constexpr Buffer(int v = 0) : value(v) {}
+            };
+            struct Tree {
+                int n = 2;
+                Buffer t;
+                constexpr Tree() {}
+                constexpr Tree(int n) : n /* field */ (n), t{n + 1} {}
+                constexpr Tree(int n, int extra) : n{n}, t(n + extra) {}
+            };
+            struct Op { int t; };
+            static_assert(Tree(n).n + Tree(n).t.value + Op{n}.t == 13);
+            static_assert(Tree(n, 2).t.value + Tree().n + Tree().t.value == 8);
+            """
+        )
+        self.assertIn("constexpr int _ = 4;", output)
+        self.assertIn(": ____ /* field */ (______), _____{______ + 1}", output)
+        self.assertIn(": ____{_______}, _____(_______ + ________)", output)
+        self.assertIn("struct Op { int _________; };", output)
+        self.assert_compiles(output)
+
+    def test_constructor_initializers_keep_members_expanded_from_macros(self):
+        (self.work / "project.hpp").write_text(
+            "#define count added{7}, count\n", encoding="utf-8"
+        )
+        output = self.convert(
+            """\
+            struct Counter {
+                int count, added, safe;
+                constexpr Counter(int value);
+                constexpr int sum() const { return count + added + safe; }
+            };
+            #include "project.hpp"
+            constexpr Counter::Counter(int value) : count(value), safe(value) {}
+            static_assert(Counter(3).sum() == 13);
+            """
+        )
+        self.assertIn("int count, added, _;", output)
+        self.assertIn(": count(___), _(___)", output)
+        self.assert_compiles(output)
+
+    def test_aggregate_bindings_and_fields_can_be_renamed_independently(self):
+        output = self.convert(
+            """\
+            struct Pair { int left, right; };
+            constexpr int check(Pair pair) {
+                auto [left, other] = pair;
+                return pair.left + pair.right + left + other;
+            }
+            static_assert(check({1, 2}) == 6);
+            """
+        )
+        self.assertIn("struct Pair { int _, __; };", output)
+        self.assertIn("auto [____, _____] = ___;", output)
+        self.assert_compiles(output)
+
+    def test_header_paths_and_unrelated_member_uses_do_not_block_renames(self):
+        (self.work / "project.hpp").write_text(
+            "struct Foreign { int size; constexpr int first() const { return 5; } };\n",
+            encoding="utf-8",
+        )
+        output = self.convert(
+            """\
+            #include <stddef.h>
+            #include "project.hpp"
+            struct Local { int size; };
+            constexpr int check() {
+                int h = 1, first = 2;
+                return Local{3}.size + Foreign{4}.size + Foreign{}.first() + h + first;
+            }
+            static_assert(check() == 15);
+            """
+        )
+        self.assertIn("#include <stddef.h>", output)
+        self.assertIn("struct Local { int _; };", output)
+        self.assertIn("int __ = 1, ___ = 2;", output)
+        self.assertIn("Local{3}._ + Foreign{4}.size + Foreign{}.first()", output)
+        self.assert_compiles(output)
+
+    def test_unrelated_instantiation_does_not_hide_dependent_member_use(self):
+        (self.work / "project.hpp").write_text(
+            "struct Foreign { int size; };\n", encoding="utf-8"
+        )
+        output = self.convert(
+            """\
+            #include "project.hpp"
+            struct Local { int size; };
+            template<class T> constexpr int measure(T value) { return value.size; }
+            static_assert(measure(Local{1}) + measure(Foreign{2}) == 3);
+            """
+        )
+        self.assertIn("struct Local { int size; };", output)
+        self.assertIn(".size; }", output)
+        self.assert_compiles(output)
+
     def test_lambda_captures_and_nested_shadowing(self):
         output = self.convert(
             """\
