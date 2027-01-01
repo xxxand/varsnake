@@ -4,6 +4,8 @@ const files = new URL("runtime/", self.location.href);
 const filename = "input.cpp";
 let runtime;
 let log = "";
+let captureTokens = false;
+let tokenRemainder = "";
 
 async function get(url) {
   const response = await fetch(url);
@@ -29,6 +31,13 @@ async function initialize() {
     readBuffer,
     compileStreaming: async (name) => WebAssembly.compile(await readBuffer(name)),
     hostWrite(text) {
+      if (captureTokens) {
+        const lines = (tokenRemainder + text).split("\n");
+        tokenRemainder = lines.pop();
+        text = lines.filter((line) =>
+          line.startsWith("identifier '") && /Loc=<input\.cpp:\d+:\d+>$/.test(line)
+        ).map((line) => `${line}\n`).join("");
+      }
       log += text;
       if (log.length > 16 * 1024 * 1024) {
         throw new Error("语法树超过 16 MB，请使用较小的 C++ 文件。");
@@ -52,34 +61,46 @@ async function initialize() {
   python.FS.writeFile("varsnake.py", script);
   python.runPython(`
 import json
-from varsnake import rename
+from varsnake import AliasProbe, prepare_alias_probe, rename
 
-def convert(source, ast, filename, order, seed, functions, aliases):
+def prepare(source, ast, filename):
+    return prepare_alias_probe(source.encode(), json.loads(ast).get("inner", []), filename)
+
+def convert(source, ast, filename, order, seed, functions, aliases, probe, diagnostics, tokens):
     roots = json.loads(ast).get("inner", [])
     # Pyodide passes JavaScript null as a distinct value from Python None.
     seed = seed if isinstance(seed, str) else None
+    evidence = ((), ())
+    if isinstance(probe, AliasProbe) and diagnostics:
+        evidence = probe.references(diagnostics.encode(), tokens.encode().splitlines(), filename)
     result, renamed, skipped = rename(
-        source.encode(), roots, filename, order, seed, functions=functions, aliases=aliases
+        source.encode(), roots, filename, order, seed,
+        functions=functions, aliases=aliases, alias_evidence=evidence,
     )
     return json.dumps(dict(source=result.decode(), renamed=renamed, skipped=skipped))
 `);
-  return { compiler, clang, convert: python.globals.get("convert") };
+  return {
+    compiler, clang, prepare: python.globals.get("prepare"), convert: python.globals.get("convert"),
+  };
 }
 
 self.onmessage = async ({ data: { source, order, seed, functions, aliases } }) => {
+  let probe;
   try {
     runtime ??= initialize();
-    const { compiler, clang, convert } = await runtime;
+    const { compiler, clang, prepare, convert } = await runtime;
+    const runClang = (...flags) => {
+      log = "";
+      return compiler.run(
+        clang, "clang", "-cc1", "-triple", "wasm32-unknown-wasip1",
+        ...compiler.clangCommonArgs.filter((arg) => arg !== "-fcolor-diagnostics"),
+        "-std=c++20", ...flags, "-x", "c++", filename,
+      );
+    };
     self.postMessage({ status: "正在分析 C++ 源码…" });
-    log = "";
     compiler.memfs.addFile(filename, source);
     try {
-      await compiler.run(
-        clang, "clang", "-cc1", "-triple", "wasm32-unknown-wasip1",
-        "-ast-dump=json", "-ast-dump-main-file-only",
-        ...compiler.clangCommonArgs.filter((arg) => arg !== "-fcolor-diagnostics"), "-std=c++20",
-        "-x", "c++", filename,
-      );
+      await runClang("-ast-dump=json", "-ast-dump-main-file-only");
     } catch (error) {
       const diagnostics = log.split("\n").filter((line) => /\b(?:error|fatal error):/.test(line));
       const details = log.replace(/\x1b\[[0-9;]*m/g, "").trim().slice(-1500);
@@ -88,13 +109,41 @@ self.onmessage = async ({ data: { source, order, seed, functions, aliases } }) =
     const start = log.search(/^\{\n +"id": [^\n]+\n +"kind": "TranslationUnitDecl"/m);
     const end = log.lastIndexOf("\n}");
     if (start < 0 || end < start) throw new Error("Clang 没有返回可用的语法树。");
+    const ast = log.slice(start, end + 2);
+    let diagnostics = "";
+    let tokens = "";
+    if (aliases) {
+      probe = prepare(source, ast, filename);
+      if (probe) {
+        self.postMessage({ status: "正在定位类型别名引用…" });
+        try {
+          compiler.memfs.addFile(filename, probe.text);
+          await runClang(
+            "-fsyntax-only", "-Wno-everything", "-Wdeprecated-declarations", "-Wsystem-headers",
+            "-fno-caret-diagnostics", "-fno-diagnostics-use-presumed-location",
+          );
+          if (log.includes("varsnake-alias-probe-")) {
+            diagnostics = log;
+            captureTokens = true;
+            await runClang("-dump-tokens");
+            tokens = log;
+          }
+        } catch {
+          // A failed probe is not a failure to parse the original program.
+          diagnostics = "";
+        }
+      }
+    }
     const result = JSON.parse(
-      convert(source, log.slice(start, end + 2), filename, order, seed, functions, aliases),
+      convert(source, ast, filename, order, seed, functions, aliases, probe, diagnostics, tokens),
     );
     self.postMessage({ result });
   } catch (error) {
     self.postMessage({ error: error.message });
   } finally {
+    probe?.destroy();
+    captureTokens = false;
+    tokenRemainder = "";
     log = "";
   }
 };

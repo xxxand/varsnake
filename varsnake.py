@@ -4,6 +4,7 @@
 import json
 import random
 import re
+from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field
 
@@ -31,6 +32,9 @@ TOKENS = re.compile(
     rb"""|(?P<identifier>[a-zA-Z_\x80-\xff][a-zA-Z_0-9\x80-\xff]*)"""
 )
 DIRECTIVE = re.compile(rb"^[ \t]*(?:#|%:)(?:\\[ \t]*\r?\n|[^\r\n])*", re.MULTILINE)
+LINE_DIRECTIVE = re.compile(
+    rb"(?:#|%:)(?:[ \t]|/\*[\s\S]*?\*/|\\\r?\n)*(?:line\b|[0-9])"
+)
 TOP_LEVEL_NODE = re.compile(rb"^    \{[ \t]*\r?\n", re.MULTILINE)
 END_TOP_LEVEL_NODE = re.compile(rb"^    \},?[ \t]*\r?$", re.MULTILINE)
 DECL_LOCATION = re.compile(
@@ -105,6 +109,88 @@ def alias_reference(node):
     return {}, {}, {}
 
 
+@dataclass
+class AliasProbe:
+    source: bytes
+    marker: bytes
+    boundaries: list[int]
+    shifts: list[int]
+
+    @property
+    def text(self):
+        return self.source.decode()
+
+    def references(self, diagnostics, token_lines, filename):
+        """Translate semantic diagnostics back to unexpanded source tokens."""
+        location = re.escape(filename.encode()) + rb":(\d+):(\d+)"
+        plain_token = re.compile(rb"^identifier '.+'[^\n]*Loc=<" + location + rb">$")
+        plain_locations = {
+            match.groups()
+            for line in token_lines
+            if (match := plain_token.match(line.rstrip(b"\r\n")))
+        }
+        diagnostic = re.compile(
+            rb"^(.*):(\d+):(\d+): warning: .* is deprecated: "
+            + re.escape(self.marker)
+            + rb"(\d+) \[-Wdeprecated-declarations\]$",
+            re.MULTILINE,
+        )
+        starts = [
+            0,
+            *(match.end() for match in re.finditer(rb"\r\n|\r|\n", self.source)),
+        ]
+        references = []
+        blocked = set()
+        for file, line, column, marker_id in diagnostic.findall(diagnostics):
+            declaration = int(marker_id)
+            if file != filename.encode() or (line, column) not in plain_locations:
+                blocked.add(declaration)
+                continue
+            offset = starts[int(line) - 1] + int(column) - 1
+            shift = bisect_right(self.boundaries, offset)
+            references.append((declaration, offset - self.shifts[shift]))
+        return references, blocked
+
+
+def prepare_alias_probe(source, roots, filename):
+    """Ask Clang to diagnose references to aliases in a temporary source copy."""
+    if LINE_DIRECTIVE.search(source):
+        # Token dumps report presumed locations after #line.
+        return None
+    marker = b"varsnake-alias-probe-"
+    while marker in source:
+        marker += b"-"
+    declarations = {}
+    for node in walk_ast(roots):
+        if node.get("kind") not in ALIAS_KINDS or not node.get("name"):
+            continue
+        if any(
+            child.get("kind") == "DeprecatedAttr" for child in node.get("inner", ())
+        ):
+            continue
+        loc = node.get("loc", {})
+        if in_main_file(loc, filename):
+            offset = loc["offset"]
+            end = offset + loc["tokLen"]
+            if source[offset:end] == node["name"].encode():
+                declarations[end] = offset
+    if not declarations:
+        return None
+
+    parts = []
+    boundaries = []
+    shifts = [0]
+    cursor = 0
+    for end, offset in sorted(declarations.items()):
+        attribute = b' [[deprecated("' + marker + str(offset).encode() + b'")]]'
+        parts.extend((source[cursor:end], attribute))
+        shifts.append(shifts[-1] + len(attribute))
+        boundaries.append(end + shifts[-1])
+        cursor = end
+    parts.append(source[cursor:])
+    return AliasProbe(b"".join(parts), marker, boundaries, shifts)
+
+
 def rename(
     source,
     roots,
@@ -114,6 +200,7 @@ def rename(
     *,
     functions=False,
     aliases=False,
+    alias_evidence=((), ()),
 ):
     tokens = {
         match.start(): match["identifier"]
@@ -236,6 +323,21 @@ def rename(
                 symbol.positions.add(offset)
                 owners[offset].add(symbol.declaration)
 
+        references, blocked_aliases = alias_evidence
+        for declaration in blocked_aliases:
+            symbol = by_declaration.get(declaration)
+            if symbol is not None:
+                symbol.blocked = True
+        for declaration, offset in references:
+            symbol = by_declaration.get(declaration)
+            if symbol is None:
+                continue
+            if tokens.get(offset) != symbol.name or offset in directive_positions:
+                symbol.blocked = True
+                continue
+            symbol.positions.add(offset)
+            owners[offset].add(symbol.declaration)
+
     # An unaccounted spelling may be a dependent reference, an inactive branch
     # or a use for which Clang's JSON has no location (e.g. a designated initializer).
     blocked_names.update(
@@ -299,6 +401,61 @@ def rename(
     return bytes(result), renamed, len(symbols) - renamed
 
 
+def native_alias_evidence(probe, clang, filename):
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    # Keep the original path and include search while supplying the probe copy.
+    with tempfile.TemporaryDirectory() as directory:
+        copy = Path(directory) / "input.cpp"
+        copy.write_bytes(probe.source)
+        overlay = Path(directory) / "overlay.json"
+        overlay.write_text(
+            json.dumps(
+                {
+                    "version": 0,
+                    "use-external-names": False,
+                    "roots": [
+                        {
+                            "type": "file",
+                            "name": filename,
+                            "external-contents": str(copy),
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        command = [*clang, "-ivfsoverlay", str(overlay)]
+        diagnostics = subprocess.run(
+            [
+                *command,
+                "-Wno-everything",
+                "-Wdeprecated-declarations",
+                "-Wsystem-headers",
+                "-fno-color-diagnostics",
+                "-fno-caret-diagnostics",
+                "-Xclang",
+                "-fno-diagnostics-use-presumed-location",
+                "--",
+                filename,
+            ],
+            capture_output=True,
+            check=False,
+        )
+        if diagnostics.returncode or probe.marker not in diagnostics.stderr:
+            return (), ()
+
+        with subprocess.Popen(
+            [*command, "-Xclang", "-dump-tokens", "--", filename],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        ) as process:
+            evidence = probe.references(diagnostics.stderr, process.stderr, filename)
+            return evidence if process.wait() == 0 else ((), ())
+
+
 def main():
     import argparse
     import mmap
@@ -340,34 +497,30 @@ def main():
         source = input_path.read_bytes()
         source.decode("utf-8")
         filename = str(input_path)
+        clang = [args.clang, f"-std={args.std}", "-x", "c++", "-fsyntax-only"]
         with tempfile.TemporaryFile() as ast_file:
             status = subprocess.run(
-                [
-                    args.clang,
-                    f"-std={args.std}",
-                    "-x",
-                    "c++",
-                    "-fsyntax-only",
-                    "-Xclang",
-                    "-ast-dump=json",
-                    "--",
-                    filename,
-                ],
+                [*clang, "-Xclang", "-ast-dump=json", "--", filename],
                 stdout=ast_file,
                 check=False,
             )
             if status.returncode:
                 return 1
             with mmap.mmap(ast_file.fileno(), 0, access=mmap.ACCESS_READ) as dump:
-                result, renamed, skipped = rename(
-                    source,
-                    main_declarations(dump, filename),
-                    filename,
-                    args.order,
-                    args.seed,
-                    functions=args.functions,
-                    aliases=args.aliases,
-                )
+                roots = list(main_declarations(dump, filename))
+        evidence = ((), ())
+        if args.aliases and (probe := prepare_alias_probe(source, roots, filename)):
+            evidence = native_alias_evidence(probe, clang, filename)
+        result, renamed, skipped = rename(
+            source,
+            roots,
+            filename,
+            args.order,
+            args.seed,
+            functions=args.functions,
+            aliases=args.aliases,
+            alias_evidence=evidence,
+        )
         if args.output == "-":
             sys.stdout.buffer.write(result)
         else:

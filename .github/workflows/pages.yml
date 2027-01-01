@@ -23,11 +23,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/configure-pages@v5
-      - name: Build static site
+      - name: Install Clang
         run: |
           sudo apt-get update
           sudo apt-get install -y clang-21 lld-21
-          CLANG=clang-21 WASM_LD=wasm-ld-21 bash build-site.sh
+      - name: Test the CLI
+        run: VARSNAKE_CLANG=clang++-21 python3 -m unittest discover -s tests -v
+      - name: Build static site
+        run: CLANG=clang-21 WASM_LD=wasm-ld-21 bash build-site.sh
       - uses: actions/upload-pages-artifact@v3
         with:
           path: _site

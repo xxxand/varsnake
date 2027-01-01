@@ -34,7 +34,7 @@ python varsnake.py main.cpp --functions --aliases
 - 支持局部变量、参数、全局变量、成员和结构化绑定。不同作用域的同名变量各自获得一个名字；同一变量的声明与引用使用同一个名字。
 - 从 `_` 开始分配不同长度，避开源码里已有的纯下划线标识符。乱序模式用同一组长度打乱分配；不填种子时每次随机。
 - `--functions` 增加当前文件定义的自由函数和静态成员函数。同名重载共用一个新名字；无法完整修改时整组保留。保留 `main`、运算符和非静态成员函数。
-- `--aliases` 增加 `using` 和 `typedef` 类型别名。只改 Clang 能绑定到别名声明的用法，例如 `ll value`；带有无法定位的用法（如某些模板类型或函数返回类型）时保留别名。
+- `--aliases` 增加 `using` 和 `typedef` 类型别名。支持定位 `ll value`、`std::vector<pii>`、`std::greater<pii>` 和 `pii f()` 里的别名引用；还有同名用法无法确认时，保留别名。这个选项会让 Clang 额外分析一份临时源码副本。
 - 注释、字面量、预处理指令和 `using ns::name;` 这类导入声明保持原样。宏展开、间接引用或无法定位的用法会使受影响的标识符保留。转换面向单个翻译单元，不用于重命名多文件接口。
 - **纯下划线命名有可移植性限制。** C++ 保留含 `__` 的标识符，也保留全局命名空间中以 `_` 开头的标识符。请在目标编译环境中验证结果。
 
@@ -50,3 +50,7 @@ python -m http.server --directory _site 8000
 ```
 
 浏览器运行时使用 [wasm-clang-runtime](https://github.com/cppstudio-io/wasm-clang-runtime) 和 [Pyodide](https://github.com/pyodide/pyodide)，构建时下载指定版本并将运行时与站点一同部署。
+
+## 测试
+
+运行 `python -m unittest discover -s tests -v`。测试需要 `clang++`；也可以通过 `VARSNAKE_CLANG` 指定路径。Pages 工作流在构建前会运行这组测试。
