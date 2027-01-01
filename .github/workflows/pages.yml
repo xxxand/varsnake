@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   deploy:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -26,8 +26,8 @@ jobs:
       - name: Build static site
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-18 lld-18
-          CLANG=clang-18 WASM_LD=wasm-ld-18 bash build-site.sh
+          sudo apt-get install -y clang-21 lld-21
+          CLANG=clang-21 WASM_LD=wasm-ld-21 bash build-site.sh
       - uses: actions/upload-pages-artifact@v3
         with:
           path: _site

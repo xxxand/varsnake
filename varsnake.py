@@ -9,6 +9,11 @@ from dataclasses import dataclass, field
 
 VARIABLE_KINDS = {"VarDecl", "ParmVarDecl", "FieldDecl", "BindingDecl"}
 FUNCTION_KINDS = {"FunctionDecl", "CXXMethodDecl"}
+SPECIAL_FUNCTION_KINDS = {
+    "CXXConstructorDecl",
+    "CXXDestructorDecl",
+    "CXXConversionDecl",
+}
 ALIAS_KINDS = {"TypeAliasDecl", "TypedefDecl"}
 CAST_KINDS = {
     "CXXFunctionalCastExpr",
@@ -71,6 +76,10 @@ def walk_ast(roots):
         stack = [root]
         while stack:
             node = stack.pop()
+            # Synthesized special members can refer to fields at the class
+            # name's location even though there is no source token to edit.
+            if node.get("isImplicit") and node.get("kind") in SPECIAL_FUNCTION_KINDS:
+                continue
             yield node
             stack.extend(reversed(node.get("inner", ())))
 

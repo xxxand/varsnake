@@ -42,7 +42,7 @@ python varsnake.py main.cpp --functions --aliases
 
 GitHub 仓库的 **Settings → Pages → Build and deployment** 选择 **GitHub Actions**；推送到 `main` 时，工作流会将生成的 `_site/` 发布到 Pages。
 
-本地构建需要 Bash、curl、tar、gzip、Node.js/npm、Clang 和 `wasm-ld`。工具版本带后缀时可用 `CLANG=clang-18 WASM_LD=wasm-ld-18` 指定。
+本地构建需要 Bash、curl、tar、gzip、Node.js/npm、Clang 21 和 `wasm-ld` 21。工具版本带后缀时可用 `CLANG=clang-21 WASM_LD=wasm-ld-21` 指定。
 
 ```bash
 bash build-site.sh
